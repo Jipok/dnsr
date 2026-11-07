@@ -299,30 +299,32 @@ func (c *RouteCache) RemovePrefix(prefix net.IPNet) {
 
 // FlushCache safely cycles arrays ensuring final system wipe out
 func (c *RouteCache) FlushCache(callback func(net.IPNet)) {
+	prefixes := c.Snapshot()
+
 	c.mu.Lock()
-
-	var prefixes []net.IPNet
-
-	for key := range c.items {
-		ip := make(net.IP, 4)
-		copy(ip, key.ip[:])
-		prefixes = append(prefixes, net.IPNet{IP: ip, Mask: net.CIDRMask(int(key.mask), 32)})
-	}
-	for key := range c.static {
-		ip := make(net.IP, 4)
-		copy(ip, key.ip[:])
-		prefixes = append(prefixes, net.IPNet{IP: ip, Mask: net.CIDRMask(int(key.mask), 32)})
-	}
-
 	c.items = make(map[cacheKey]*list.Element)
 	c.static = make(map[cacheKey]struct{})
 	c.evictList.Init()
-
 	c.mu.Unlock()
 
 	for _, p := range prefixes {
 		callback(p)
 	}
+}
+
+// Snapshot returns all cached prefixes (static and dynamic) without mutating the cache
+func (c *RouteCache) Snapshot() []net.IPNet {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	prefixes := make([]net.IPNet, 0, len(c.static)+len(c.items))
+	for key := range c.static {
+		prefixes = append(prefixes, net.IPNet{IP: net.IP{key.ip[0], key.ip[1], key.ip[2], key.ip[3]}, Mask: net.CIDRMask(int(key.mask), 32)})
+	}
+	for key := range c.items {
+		prefixes = append(prefixes, net.IPNet{IP: net.IP{key.ip[0], key.ip[1], key.ip[2], key.ip[3]}, Mask: net.CIDRMask(int(key.mask), 32)})
+	}
+	return prefixes
 }
 
 // Len summarizes entries tracked concurrently

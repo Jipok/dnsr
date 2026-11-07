@@ -37,27 +37,21 @@ func setupRouting() {
 		}
 	})
 
-	activeTunnel = tunnels[0]
-	if len(tunnels) > 1 {
-		log.Printf("Probing %d tunnels to select initial active interface...", len(tunnels))
-		selected := false
-		for _, t := range tunnels {
-			status := red("DOWN")
-			if probeTunnel(context.Background(), t, args.CheckTimeout) {
-				status = green("UP")
-				if !selected {
-					activeTunnel = t
-					selected = true
-				}
+	log.Printf("Probing %d tunnel(s) to select initial active interface...", len(tunnels))
+	for _, t := range tunnels {
+		status := red("DOWN")
+		if probeTunnel(context.Background(), t, args.CheckTimeout) {
+			status = green("UP")
+			if activeTunnel == nil {
+				activeTunnel = t
 			}
-			log.Printf("  Tunnel %s (%s): %s", t.Name, tunnelLabel(t), status)
 		}
-		if !selected {
-			log.Printf(yellow("Warning: no tunnel answered initial probe, defaulting to %s (%s)"),
-				activeTunnel.Name, tunnelLabel(activeTunnel))
-		} else {
-			log.Printf(green("Selected active tunnel: %s (%s)"), activeTunnel.Name, tunnelLabel(activeTunnel))
-		}
+		log.Printf("  Tunnel %s (%s): %s", t.Name, tunnelLabel(t), status)
+	}
+	if activeTunnel == nil {
+		log.Print(yellow("Warning: no tunnel answered initial probe; routes deferred until a tunnel comes online"))
+	} else {
+		log.Printf(green("Selected active tunnel: %s (%s)"), activeTunnel.Name, tunnelLabel(activeTunnel))
 	}
 
 	// Open connection to NETLINK_ROUTE
@@ -80,7 +74,10 @@ func setupRouting() {
 		}
 		for _, prefix := range existingPrefixes {
 			proxyIPset.AddPrefix(prefix)
-			if t != activeTunnel {
+			if activeTunnel == nil {
+				_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+				_ = sendRouteRequest(conn, unix.RTM_DELROUTE, unix.NLM_F_ACK, t.Link.Index, prefix)
+			} else if t != activeTunnel {
 				_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
 				_ = sendRouteRequest(conn, unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK, activeTunnel.Link.Index, prefix)
 			}
@@ -137,7 +134,7 @@ func setupRouting() {
 				prefix = &net.IPNet{IP: parsedIP.To4(), Mask: net.CIDRMask(32, 32)}
 			}
 
-			if proxyIPset.AddStaticPrefix(*prefix) {
+			if !overlapsEndpoint(*prefix) && proxyIPset.AddStaticPrefix(*prefix) {
 				batch = append(batch, routeBatchItem{
 					prefix: *prefix,
 					name:   "`user-preset`",
@@ -146,13 +143,17 @@ func setupRouting() {
 		}
 		file.Close()
 
-		if len(batch) > 0 {
+		if activeTunnel != nil && len(batch) > 0 {
 			totalCount += addRoutesBatch(batch)
 		}
 	}
 
 	if args.PresetIPs != "" {
-		log.Printf("Loaded %d preset rules from files", totalCount)
+		if activeTunnel == nil {
+			log.Printf("Queued %d preset rules from files (waiting for tunnel)", proxyIPset.Len())
+		} else {
+			log.Printf("Loaded %d preset rules from files", totalCount)
+		}
 	}
 }
 
@@ -164,9 +165,12 @@ func cleanupRouting() {
 		return
 	}
 
-	proxyIPset.FlushCache(func(prefix net.IPNet) {
-		delRoute(prefix)
-	})
+	netlinkMu.Lock()
+	if activeTunnel != nil {
+		syncTunnelRoutesLocked(activeTunnel.Link.Index, 0)
+	}
+	netlinkMu.Unlock()
+	proxyIPset.FlushCache(func(net.IPNet) {})
 
 	log.Println(green("Routing cleanup completed"))
 }
@@ -175,6 +179,10 @@ func cleanupRouting() {
 func delRoute(prefix net.IPNet) error {
 	netlinkMu.Lock()
 	defer netlinkMu.Unlock()
+
+	if activeTunnel == nil {
+		return nil
+	}
 
 	c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
 	if err != nil {
@@ -226,6 +234,16 @@ func (m *rtMessage) MarshalBinary() ([]byte, error) {
 // addRoutesBatch adds a slice of Subnets/IPs reusing a single netlink connection
 func addRoutesBatch(items []routeBatchItem) int {
 	netlinkMu.Lock()
+	if activeTunnel == nil {
+		for _, item := range items {
+			if overlapsEndpoint(item.prefix) {
+				proxyIPset.RemovePrefix(item.prefix)
+			}
+		}
+		netlinkMu.Unlock()
+		return 0
+	}
+
 	c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
 	if err != nil {
 		netlinkMu.Unlock()
@@ -292,6 +310,12 @@ func sendRouteRequest(c *netlink.Conn, typeHeader netlink.HeaderType, flags netl
 		Protocol: unix.RTPROT_BOOT,
 		Scope:    unix.RT_SCOPE_UNIVERSE,
 		Type:     unix.RTN_UNICAST,
+	}
+	if typeHeader == unix.RTM_DELROUTE {
+		// Wildcards: foreign routes (`ip route add ... dev X`) have scope link / proto static
+		rt.Protocol = unix.RTPROT_UNSPEC
+		rt.Scope = unix.RT_SCOPE_NOWHERE
+		rt.Type = unix.RTN_UNSPEC
 	}
 	rtData, _ := rt.MarshalBinary()
 
@@ -476,34 +500,61 @@ func probeTunnel(parentCtx context.Context, t *Tunnel, timeout time.Duration) bo
 	return false
 }
 
-// moveRoutesLocked moves our routes from one dnsrN to another. Only routes the kernel actually
-// holds on `from` are touched: proxyIPset may also contain prefixes owned by foreign routes (EEXIST)
-func moveRoutesLocked(from, to int) int {
+// syncTunnelRoutesLocked moves/deletes routes on `from` (if > 0) or installs cached routes on `to` (if from == 0)
+func syncTunnelRoutesLocked(from, to int) int {
 	c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
 	if err != nil {
-		log.Printf(red("Error:")+" dialing netlink for route replacement: %v", err)
+		log.Printf(red("Error:")+" dialing netlink for route sync: %v", err)
 		return 0
 	}
 	defer c.Close()
 
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-	prefixes, err := listRoutes(c, from)
-	if err != nil {
-		log.Printf(red("Error:")+" can't read netlink routes: %v", err)
-		return 0
+	var prefixes []net.IPNet
+	if from > 0 {
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		prefixes, err = listRoutes(c, from)
+		if err != nil {
+			log.Printf(red("Error:")+" can't read netlink routes: %v", err)
+			return 0
+		}
+	} else {
+		prefixes = proxyIPset.Snapshot()
 	}
 
-	updated := 0
+	count := 0
 	for _, prefix := range prefixes {
+		if to > 0 && overlapsEndpoint(prefix) {
+			proxyIPset.RemovePrefix(prefix)
+			continue
+		}
 		_ = c.SetDeadline(time.Now().Add(1 * time.Second))
-		err := sendRouteRequest(c, unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK, to, prefix)
-		if err == nil || errors.Is(err, unix.EEXIST) {
-			updated++
-		} else if args.Verbose {
-			log.Printf(yellow("Failed to replace route %s: %v"), prefix.String(), err)
+		var err error
+		if to == 0 {
+			err = sendRouteRequest(c, unix.RTM_DELROUTE, unix.NLM_F_ACK, from, prefix)
+		} else if from == 0 {
+			// Activation from cache: never hijack foreign routes (same as addRoutesBatch)
+			err = sendRouteRequest(c, unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK, to, prefix)
+		} else {
+			err = sendRouteRequest(c, unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK, to, prefix)
+		}
+		if err == nil {
+			count++
+		} else if !errors.Is(err, unix.EEXIST) && args.Verbose {
+			log.Printf(yellow("Failed to sync route %s: %v"), prefix.String(), err)
 		}
 	}
-	return updated
+	return count
+}
+
+func flushEndpointConntrack() {
+	if args.NoConntrack {
+		return
+	}
+	for _, epIP := range endpointIPs {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctx, "conntrack", "-D", "-d", epIP.String()).Run()
+		cancel()
+	}
 }
 
 func switchActiveTunnel(newTun *Tunnel) {
@@ -514,7 +565,15 @@ func switchActiveTunnel(newTun *Tunnel) {
 		return
 	}
 	activeTunnel = newTun
-	updated := moveRoutesLocked(oldTun.Link.Index, newTun.Link.Index)
+
+	fromIdx, toIdx := 0, 0
+	if oldTun != nil {
+		fromIdx = oldTun.Link.Index
+	}
+	if newTun != nil {
+		toIdx = newTun.Link.Index
+	}
+	count := syncTunnelRoutesLocked(fromIdx, toIdx)
 	netlinkMu.Unlock()
 
 	if !args.NoConntrack && oldTun != nil && oldTun.AddressIP != "" {
@@ -523,40 +582,52 @@ func switchActiveTunnel(newTun *Tunnel) {
 		cancel()
 	}
 
-	log.Printf(green("[FAILOVER] Tunnel %s unreachable: switched active tunnel %s (%s) -> %s (%s) [updated %d routes]"),
-		oldTun.Name, oldTun.Name, tunnelLabel(oldTun), newTun.Name, tunnelLabel(newTun), updated)
+	switch {
+	case oldTun != nil && newTun != nil:
+		log.Printf(green("[FAILOVER] Tunnel %s unreachable: switched active tunnel %s (%s) -> %s (%s) [updated %d routes]"),
+			oldTun.Name, oldTun.Name, tunnelLabel(oldTun), newTun.Name, tunnelLabel(newTun), count)
+	case oldTun != nil:
+		log.Printf(red("[FAILOVER] All tunnels unreachable: suspended tunnel %s (%s) [removed %d routes, traffic goes direct]"),
+			oldTun.Name, tunnelLabel(oldTun), count)
+	case newTun != nil:
+		log.Printf(green("[FAILOVER] Tunnel %s (%s) is online: activated %d routes"),
+			newTun.Name, tunnelLabel(newTun), count)
+	}
 }
 
 func startFailoverMonitor(ctx context.Context) {
-	ticker := time.NewTicker(args.CheckInterval)
-	defer ticker.Stop()
-
 	fails := 0
 	for {
+		interval := args.CheckInterval
+		if activeTunnel == nil && interval > 3*time.Second {
+			interval = 3 * time.Second
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(interval):
 		}
 
 		cur := activeTunnel
-		if probeTunnel(ctx, cur, args.CheckTimeout) {
-			if fails > 0 {
-				log.Printf(green("[HEALTH] Active tunnel %s (%s) is healthy again"), cur.Name, tunnelLabel(cur))
-				fails = 0
+		if cur != nil {
+			if probeTunnel(ctx, cur, args.CheckTimeout) {
+				if fails > 0 {
+					log.Printf(green("[HEALTH] Active tunnel %s (%s) is healthy again"), cur.Name, tunnelLabel(cur))
+					fails = 0
+				}
+				continue
 			}
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-
-		fails++
-		log.Printf(yellow("[HEALTH] Active tunnel %s (%s) check failed (%d/%d)"),
-			cur.Name, tunnelLabel(cur), fails, args.FailThreshold)
-
-		if fails < args.FailThreshold {
-			continue
+			if ctx.Err() != nil {
+				return
+			}
+			fails++
+			log.Printf(yellow("[HEALTH] Active tunnel %s (%s) check failed (%d/%d)"),
+				cur.Name, tunnelLabel(cur), fails, args.FailThreshold)
+			if fails < args.FailThreshold {
+				continue
+			}
+		} else {
+			flushEndpointConntrack()
 		}
 
 		var next *Tunnel
@@ -570,12 +641,7 @@ func startFailoverMonitor(ctx context.Context) {
 			return
 		}
 
-		if next != nil {
-			fails = 0
-			switchActiveTunnel(next)
-		} else {
-			log.Printf(red("[FAILOVER] Tunnel %s (%s) is unreachable and no healthy standby tunnel was found!"),
-				cur.Name, tunnelLabel(cur))
-		}
+		fails = 0
+		switchActiveTunnel(next)
 	}
 }

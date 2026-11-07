@@ -17,7 +17,7 @@ import (
 
 const (
 	NFQUEUE     = 2034
-	APP_VERSION = "dnsr 5.2.0"
+	APP_VERSION = "dnsr 5.3.0"
 )
 
 type Args struct {
@@ -64,9 +64,9 @@ func main() {
 	flag.BoolVarP(&args.Persistent, "persistent", "p", false, "Keep interface (if created) and routes after exit")
 	flag.BoolVar(&args.NoConntrack, "no-conntrack", false, "Disable dropping active connections via conntrack")
 
-	flag.DurationVar(&args.CheckInterval, "check-interval", 10*time.Second, "Health check interval when multiple tunnels are used")
+	flag.DurationVar(&args.CheckInterval, "check-interval", 10*time.Second, "Tunnel health check interval")
 	flag.DurationVar(&args.CheckTimeout, "check-timeout", 3*time.Second, "Health check timeout per tunnel")
-	flag.IntVar(&args.FailThreshold, "fail-threshold", 3, "Consecutive health check failures before switching tunnel")
+	flag.IntVar(&args.FailThreshold, "fail-threshold", 3, "Consecutive health check failures before switching/disabling tunnel")
 
 	// Disable sorting to keep logical grouping defined above
 	flag.CommandLine.SortFlags = false
@@ -230,9 +230,7 @@ func main() {
 	setupNfqueue()
 
 	monitorCtx, monitorCancel := context.WithCancel(context.Background())
-	if len(tunnels) > 1 {
-		go startFailoverMonitor(monitorCtx)
-	}
+	go startFailoverMonitor(monitorCtx)
 
 	fmt.Println("====================")
 	<-sigChan

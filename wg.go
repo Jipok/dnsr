@@ -92,10 +92,13 @@ func setupTunnels() {
 		log.Fatal(red("No tunnel interfaces could be initialized"))
 	}
 	tunnels = ready
-	if len(tunnels) > 1 {
-		// Loose rp_filter: replies to health probes may arrive via a non-active tunnel
-		for _, t := range tunnels {
-			_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+t.Name+"/rp_filter", []byte("2"), 0644)
+	// Loose rp_filter and RT_TABLE_DEFAULT probe routes allow SO_BINDTODEVICE health checks
+	// even when a tunnel is on standby or has no routes in RT_TABLE_MAIN
+	for i, t := range tunnels {
+		_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+t.Name+"/rp_filter", []byte("2"), 0644)
+		metric := strconv.Itoa(1000 + i)
+		for _, host := range probeHosts {
+			execCommand("ip", "route", "replace", host+"/32", "dev", t.Name, "scope", "global", "table", "default", "metric", metric)
 		}
 	}
 	setUpMasqueradeAll()
@@ -172,6 +175,11 @@ func removeTunnels() {
 		execCommand("nft delete table ip dnsr-nat")
 	}
 	for _, t := range tunnels {
+		if t.ConfigPath == "" {
+			for _, host := range probeHosts {
+				execCommand("ip", "route", "del", host+"/32", "dev", t.Name, "table", "default")
+			}
+		}
 		removeInterface(t.Name, t.ConfigPath != "")
 	}
 }

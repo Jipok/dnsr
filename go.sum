@@ -1,5 +1,5 @@
-github.com/Jipok/wgctrl-go v1.3.0 h1:Gy7FiLI1k3vrO+l/wkNyxTeofL7R5PnIFG+IelbmBIk=
-github.com/Jipok/wgctrl-go v1.3.0/go.mod h1:GrJJ7jsDCnIgf2t9mjYNF7KxmOT6codxbglM1XJx1K8=
+github.com/Jipok/wgctrl-go v1.3.1 h1:A68YpxcxpagG4JFw28FUPCEuGt3m+PmRlqPijUzX6Qo=
+github.com/Jipok/wgctrl-go v1.3.1/go.mod h1:GrJJ7jsDCnIgf2t9mjYNF7KxmOT6codxbglM1XJx1K8=
 github.com/florianl/go-nfqueue v1.3.2 h1:8DPzhKJHywpHJAE/4ktgcqveCL7qmMLsEsVD68C4x4I=
 github.com/florianl/go-nfqueue v1.3.2/go.mod h1:eSnAor2YCfMCVYrVNEhkLGN/r1L+J4uDjc0EUy0tfq4=
 github.com/google/go-cmp v0.5.6/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=

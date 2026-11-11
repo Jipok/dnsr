@@ -101,9 +101,9 @@ Options:
   -v, --verbose                   Enable verbose output
   -p, --persistent                Keep interface (if created) and routes after exit
       --no-conntrack              Disable dropping active connections via conntrack
-      --check-interval duration   Health check interval when multiple tunnels are used (default 10s)
+      --check-interval duration   Tunnel health check interval (default 10s)
       --check-timeout duration    Health check timeout per tunnel (default 3s)
-      --fail-threshold int        Consecutive health check failures before switching tunnel (default 3)
+      --fail-threshold int        Consecutive health check failures before switching/disabling tunnel (default 3)
 
 Multiple proxy/block/ips lists can be specified using semicolon (;)
 Example: proxy1.lst;proxy2.lst;proxy3.lst

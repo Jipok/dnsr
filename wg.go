@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -43,6 +44,8 @@ type WireguardConfig struct {
 	MaxHandshakeAttempts wgtypes.UintRange
 	RandomTrailers       *bool
 	DisableCookies       *bool
+
+	deviceConfig wgtypes.Config
 }
 
 type PeerConfig struct {
@@ -70,63 +73,118 @@ func findExistingDnsrInterfaces() []string {
 }
 
 func setupTunnels() {
-	var ready []*Tunnel
+	var valid []*Tunnel
 	for _, t := range tunnels {
 		if t.ConfigPath != "" {
-			if err := setupTunnelWireguard(t); err != nil {
-				log.Printf(red("[%s] Failed to initialize tunnel (%s): %v"), t.Name, t.ConfigPath, err)
-				continue
+			config, err := parseWGConfig(t.ConfigPath)
+			if err == nil {
+				err = validateConfig(config)
 			}
-		} else {
-			iface, err := net.InterfaceByName(t.Name)
 			if err != nil {
-				log.Printf(red("[%s] Interface not found: %v"), t.Name, err)
+				log.Printf(red("[%s] Invalid configuration (%s): %v"), t.Name, t.ConfigPath, err)
 				continue
 			}
-			t.Link = iface
-			log.Printf(green("Using `%s` interface"), t.Name)
+			t.config = config
 		}
-		ready = append(ready, t)
+		valid = append(valid, t)
 	}
-	if len(ready) == 0 {
-		log.Fatal(red("No tunnel interfaces could be initialized"))
+	if len(valid) == 0 {
+		log.Fatal(red("No valid tunnel configurations"))
 	}
-	tunnels = ready
-	// Loose rp_filter and RT_TABLE_DEFAULT probe routes allow SO_BINDTODEVICE health checks
-	// even when a tunnel is on standby or has no routes in RT_TABLE_MAIN
-	for i, t := range tunnels {
-		_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+t.Name+"/rp_filter", []byte("2"), 0644)
-		metric := strconv.Itoa(1000 + i)
-		for _, host := range probeHosts {
-			execCommand("ip", "route", "replace", host+"/32", "dev", t.Name, "scope", "global", "table", "default", "metric", metric)
-		}
+	tunnels = valid
+	if useNFT {
+		execCommand("nft add table ip dnsr-nat")
+		execCommand("nft add chain ip dnsr-nat postrouting { type nat hook postrouting priority 100 \\; }")
+		execCommand("nft add chain ip dnsr-nat mangle_forward { type filter hook forward priority mangle \\; }")
 	}
-	setUpMasqueradeAll()
+	retryTunnels(context.Background())
 }
 
-func setupTunnelWireguard(t *Tunnel) error {
-	config, err := parseWGConfig(t.ConfigPath)
-	if err != nil {
-		return err
+func retryTunnels(ctx context.Context) bool {
+	initialized := false
+	for i, t := range tunnels {
+		if ctx.Err() != nil {
+			return initialized
+		}
+		if t.Link != nil || time.Now().Before(t.retryAt) {
+			continue
+		}
+		if err := setupTunnel(ctx, t, i); err != nil {
+			if t.retryDelay == 0 {
+				t.retryDelay = 3 * time.Second
+			} else if t.retryDelay*2 < time.Minute {
+				t.retryDelay *= 2
+			}
+			t.retryAt = time.Now().Add(t.retryDelay)
+			log.Printf(yellow("[%s] Initialization failed (%s): %v; retry in %s"), t.Name, tunnelLabel(t), err, t.retryDelay)
+		} else {
+			t.retryDelay = 0
+			t.retryAt = time.Time{}
+			initialized = true
+		}
 	}
+	return initialized
+}
 
-	if err := validateConfig(config); err != nil {
-		return fmt.Errorf("configuration validation failed: %w", err)
-	}
-
-	if err := setupInterface(t, config); err != nil {
-		killAWG(t)
-		removeInterface(t.Name, true)
-		return err
+func setupTunnel(ctx context.Context, t *Tunnel, index int) error {
+	if t.config != nil {
+		resolveCtx, cancel := context.WithTimeout(ctx, args.CheckTimeout)
+		defer cancel()
+		for i, peer := range t.config.Peers {
+			if peer.Endpoint == "" {
+				continue
+			}
+			host, _, _ := net.SplitHostPort(peer.Endpoint) // validated before initialization
+			addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+			if err != nil {
+				return fmt.Errorf("failed to resolve endpoint for peer %d: %w", i+1, err)
+			}
+			if len(addrs) == 0 {
+				return fmt.Errorf("no addresses found for peer %d endpoint %s", i+1, host)
+			}
+			addr := addrs[0]
+			for _, candidate := range addrs {
+				if ip4 := candidate.IP.To4(); ip4 != nil {
+					addr = net.IPAddr{IP: ip4}
+					break
+				}
+			}
+			endpoint := t.config.deviceConfig.Peers[i].Endpoint
+			endpoint.IP, endpoint.Zone = addr.IP, addr.Zone
+			registerEndpointIP(addr.IP)
+		}
+		if err := resolveCtx.Err(); err != nil {
+			return err
+		}
+		// Do not remove an interface created by another service while DNS was pending.
+		if _, err := net.InterfaceByName(t.Name); err == nil {
+			return fmt.Errorf("interface %s already exists", t.Name)
+		}
+		if err := setupInterface(t, t.config); err != nil {
+			killAWG(t)
+			removeInterface(t.Name, true)
+			t.AddressIP = ""
+			return err
+		}
 	}
 
 	iface, err := net.InterfaceByName(t.Name)
 	if err != nil {
-		return fmt.Errorf("created interface `%s` could not be found: %w", t.Name, err)
+		return err
 	}
-	t.Link = iface
+	if iface.Flags&net.FlagUp == 0 {
+		return fmt.Errorf("interface `%s` is down", t.Name)
+	}
 
-	log.Printf(green("Interface `%s` (%s) successfully configured"), t.Name, t.ConfigPath)
+	// Keep probe setup idempotent across unclean exits with an external interface.
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+t.Name+"/rp_filter", []byte("2"), 0644)
+	t.probeMetric = 1000 + index
+	for _, host := range probeHosts {
+		execCommand("ip", "route", "replace", host+"/32", "dev", t.Name, "scope", "global", "table", "default", "metric", strconv.Itoa(t.probeMetric))
+	}
+	setUpMasquerade(t)
+	t.Link = iface
+	log.Printf(green("Interface `%s` (%s) successfully configured"), t.Name, tunnelLabel(t))
 	return nil
 }
 
@@ -167,7 +225,9 @@ func removeTunnels() {
 
 	if args.Persistent {
 		for _, t := range tunnels {
-			fmt.Printf(yellow("WireGuard interface '%s' remains active.\n"), t.Name)
+			if t.Link != nil {
+				fmt.Printf(yellow("WireGuard interface '%s' remains active.\n"), t.Name)
+			}
 		}
 		return
 	}
@@ -175,9 +235,12 @@ func removeTunnels() {
 		execCommand("nft delete table ip dnsr-nat")
 	}
 	for _, t := range tunnels {
+		if t.Link == nil {
+			continue
+		}
 		if t.ConfigPath == "" {
 			for _, host := range probeHosts {
-				execCommand("ip", "route", "del", host+"/32", "dev", t.Name, "table", "default")
+				execCommand("ip", "route", "del", host+"/32", "dev", t.Name, "table", "default", "metric", strconv.Itoa(t.probeMetric))
 			}
 		}
 		removeInterface(t.Name, t.ConfigPath != "")
@@ -389,26 +452,6 @@ func parseOnOff(s string) bool {
 	return false
 }
 
-func validateConfig(config *WireguardConfig) error {
-	if config.PrivateKey == "" {
-		return fmt.Errorf("private key is required")
-	}
-	if len(config.Address) == 0 {
-		return fmt.Errorf("address is required")
-	}
-
-	for i, peer := range config.Peers {
-		if peer.PublicKey == "" {
-			return fmt.Errorf("public key is required for peer %d", i)
-		}
-		if peer.AllowedIPs == "" {
-			return fmt.Errorf("allowed IPs are required for peer %d", i)
-		}
-	}
-
-	return nil
-}
-
 func setupInterface(t *Tunnel, config *WireguardConfig) error {
 	ifName := t.Name
 
@@ -477,6 +520,7 @@ func setupInterface(t *Tunnel, config *WireguardConfig) error {
 			awgCmd.Stdout = pw
 			awgCmd.Stderr = pw
 			go func() {
+				defer pr.Close()
 				buf := make([]byte, 4096)
 				for {
 					n, err := pr.Read(buf)
@@ -492,6 +536,7 @@ func setupInterface(t *Tunnel, config *WireguardConfig) error {
 			}()
 
 			if err := awgCmd.Start(); err != nil {
+				pw.Close()
 				return fmt.Errorf("failed to start amneziawg-go: %w", err)
 			}
 			t.AWGProcess = awgCmd.Process
@@ -591,6 +636,54 @@ func setupInterface(t *Tunnel, config *WireguardConfig) error {
 	}
 	defer wgClient.Close()
 
+	if err := wgClient.ConfigureDevice(ifName, config.deviceConfig); err != nil {
+		return fmt.Errorf("failed to configure WireGuard device: %v", err)
+	}
+
+	// Bring up interface
+	if args.Verbose {
+		log.Printf("Bringing up interface %s", ifName)
+	}
+	execCommand("ip", "link", "set", "up", "dev", ifName)
+
+	// Display final configuration
+	if args.Verbose {
+		log.Printf("=========================")
+		device, err := wgClient.Device(ifName)
+		if err != nil {
+			log.Printf(yellow("Warning:")+" failed to show configuration: %v", err)
+		} else {
+			log.Printf("Interface: %s", device.Name)
+			log.Printf("  Public key: %s", device.PublicKey.String())
+			log.Printf("  Listen port: %d", device.ListenPort)
+			for _, peer := range device.Peers {
+				log.Printf("  Peer: %s", peer.PublicKey.String())
+				log.Printf("    Endpoint: %s", peer.Endpoint)
+				log.Printf("    Allowed IPs: %v", peer.AllowedIPs)
+			}
+		}
+		log.Printf("=========================")
+	}
+	return nil
+}
+
+// Validate and prepare all static fields before attempting network-dependent initialization.
+func validateConfig(config *WireguardConfig) error {
+	if config.PrivateKey == "" {
+		return fmt.Errorf("private key is required")
+	}
+	if len(config.Address) == 0 {
+		return fmt.Errorf("address is required")
+	}
+	for _, addr := range config.Address {
+		if _, _, err := net.ParseCIDR(addr); err != nil && net.ParseIP(addr) == nil {
+			return fmt.Errorf("invalid Address: %v", err)
+		}
+	}
+	if config.ListenPort < 0 || config.ListenPort > 65535 {
+		return fmt.Errorf("ListenPort must be between 0 and 65535")
+	}
+
 	// Parse private key
 	privateKey, err := wgtypes.ParseKey(config.PrivateKey)
 	if err != nil {
@@ -613,23 +706,31 @@ func setupInterface(t *Tunnel, config *WireguardConfig) error {
 			PublicKey: pubKey,
 		}
 
-		if peer.AllowedIPs != "" {
-			allowedIPs := strings.Split(peer.AllowedIPs, ",")
-			for _, ipStr := range allowedIPs {
-				_, ipNet, err := net.ParseCIDR(strings.TrimSpace(ipStr))
-				if err != nil {
-					return fmt.Errorf("failed to parse AllowedIPs for peer %d: %v", i+1, err)
-				}
-				peerConfig.AllowedIPs = append(peerConfig.AllowedIPs, *ipNet)
+		if peer.AllowedIPs == "" {
+			return fmt.Errorf("allowed IPs are required for peer %d", i+1)
+		}
+		allowedIPs := strings.Split(peer.AllowedIPs, ",")
+		for _, ipStr := range allowedIPs {
+			_, ipNet, err := net.ParseCIDR(strings.TrimSpace(ipStr))
+			if err != nil {
+				return fmt.Errorf("failed to parse AllowedIPs for peer %d: %v", i+1, err)
 			}
+			peerConfig.AllowedIPs = append(peerConfig.AllowedIPs, *ipNet)
 		}
 
 		if peer.Endpoint != "" {
-			endpoint, err := net.ResolveUDPAddr("udp", peer.Endpoint)
+			host, port, err := net.SplitHostPort(peer.Endpoint)
 			if err != nil {
-				return fmt.Errorf("failed to resolve endpoint for peer %d: %v", i+1, err)
+				return fmt.Errorf("invalid endpoint for peer %d: %v", i+1, err)
 			}
-			peerConfig.Endpoint = endpoint
+			if host == "" {
+				return fmt.Errorf("endpoint host is required for peer %d", i+1)
+			}
+			n, err := net.LookupPort("udp", port)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid endpoint port for peer %d: %q", i+1, port)
+			}
+			peerConfig.Endpoint = &net.UDPAddr{Port: n}
 		}
 
 		if peer.PresharedKey != "" {
@@ -743,59 +844,18 @@ func setupInterface(t *Tunnel, config *WireguardConfig) error {
 	deviceConfig.RandomTrailers = config.RandomTrailers
 	deviceConfig.DisableCookies = config.DisableCookies
 
-	if err := wgClient.ConfigureDevice(ifName, deviceConfig); err != nil {
-		return fmt.Errorf("failed to configure WireGuard device: %v", err)
-	}
-
-	for _, p := range peerConfigs {
-		if p.Endpoint != nil {
-			registerEndpointIP(p.Endpoint.IP)
-		}
-	}
-
-	// Bring up interface
-	if args.Verbose {
-		log.Printf("Bringing up interface %s", ifName)
-	}
-	execCommand("ip", "link", "set", "up", "dev", ifName)
-
-	// Display final configuration
-	if args.Verbose {
-		log.Printf("=========================")
-		device, err := wgClient.Device(ifName)
-		if err != nil {
-			log.Printf(yellow("Warning:")+" failed to show configuration: %v", err)
-		} else {
-			log.Printf("Interface: %s", device.Name)
-			log.Printf("  Public key: %s", device.PublicKey.String())
-			log.Printf("  Listen port: %d", device.ListenPort)
-			for _, peer := range device.Peers {
-				log.Printf("  Peer: %s", peer.PublicKey.String())
-				log.Printf("    Endpoint: %s", peer.Endpoint)
-				log.Printf("    Allowed IPs: %v", peer.AllowedIPs)
-			}
-		}
-		log.Printf("=========================")
-	}
-
+	config.deviceConfig = deviceConfig
 	return nil
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 
-func setUpMasqueradeAll() {
+func setUpMasquerade(t *Tunnel) {
 	if useNFT {
-		execCommand("nft add table ip dnsr-nat")
-		execCommand("nft add chain ip dnsr-nat postrouting { type nat hook postrouting priority 100 \\; }")
-		execCommand("nft add chain ip dnsr-nat mangle_forward { type filter hook forward priority mangle \\; }")
-		for _, t := range tunnels {
-			execCommand("nft add rule ip dnsr-nat postrouting oifname", t.Name, "masquerade")
-			execCommand("nft add rule ip dnsr-nat mangle_forward oifname", t.Name, "tcp flags syn tcp option maxseg size set 1340")
-		}
+		execCommand("nft add rule ip dnsr-nat postrouting oifname", t.Name, "masquerade")
+		execCommand("nft add rule ip dnsr-nat mangle_forward oifname", t.Name, "tcp flags syn tcp option maxseg size set 1340")
 	} else {
-		for _, t := range tunnels {
-			execCommand(fmt.Sprintf("iptables -t nat -A POSTROUTING -o %s -j MASQUERADE", t.Name))
-			execCommand(fmt.Sprintf("iptables -t mangle -I FORWARD -o %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340", t.Name))
-		}
+		execCommand(fmt.Sprintf("iptables -t nat -A POSTROUTING -o %s -j MASQUERADE", t.Name))
+		execCommand(fmt.Sprintf("iptables -t mangle -I FORWARD -o %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340", t.Name))
 	}
 }

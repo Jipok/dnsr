@@ -17,7 +17,7 @@ import (
 
 const (
 	NFQUEUE     = 2034
-	APP_VERSION = "dnsr 5.3.0"
+	APP_VERSION = "dnsr 5.3.1"
 )
 
 type Args struct {
@@ -42,6 +42,11 @@ type Tunnel struct {
 	AddressIP  string
 	Link       *net.Interface
 	AWGProcess *os.Process
+
+	probeMetric int
+	config      *WireguardConfig
+	retryAt     time.Time
+	retryDelay  time.Duration
 }
 
 var (
@@ -230,13 +235,18 @@ func main() {
 	setupNfqueue()
 
 	monitorCtx, monitorCancel := context.WithCancel(context.Background())
-	go startFailoverMonitor(monitorCtx)
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		startFailoverMonitor(monitorCtx)
+	}()
 
 	fmt.Println("====================")
 	<-sigChan
 	log.Println("Shutting down...")
 
 	monitorCancel()
+	<-monitorDone
 	removeNfqueue()
 	cleanupRouting()
 }

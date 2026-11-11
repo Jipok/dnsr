@@ -67,6 +67,9 @@ func setupRouting() {
 
 	// 1. Find collisions (analogous to nlListRoutes)
 	for _, t := range tunnels {
+		if t.Link == nil {
+			continue
+		}
 		existingPrefixes, err := listRoutes(conn, t.Link.Index)
 		if err != nil {
 			log.Fatalf(red("Error:")+" can't read netlink routes: %v", err)
@@ -446,12 +449,27 @@ func registerEndpointIP(ip net.IP) {
 	if ip4 == nil {
 		return
 	}
+	netlinkMu.Lock()
 	for _, existing := range endpointIPs {
 		if existing.Equal(ip4) {
+			netlinkMu.Unlock()
 			return
 		}
 	}
 	endpointIPs = append(endpointIPs, ip4)
+	netlinkMu.Unlock()
+
+	// A late-resolved endpoint may already be covered by cached preset/DNS routes.
+	if proxyIPset != nil {
+		for _, prefix := range proxyIPset.Snapshot() {
+			if prefix.Contains(ip4) {
+				if err := delRoute(prefix); err != nil && !errors.Is(err, unix.ESRCH) {
+					log.Printf(yellow("Failed to remove route covering endpoint %s: %v"), ip4, err)
+				}
+				proxyIPset.RemovePrefix(prefix)
+			}
+		}
+	}
 }
 
 func overlapsEndpoint(prefix net.IPNet) bool {
@@ -471,6 +489,9 @@ func tunnelLabel(t *Tunnel) string {
 }
 
 func probeTunnel(parentCtx context.Context, t *Tunnel, timeout time.Duration) bool {
+	if t.Link == nil {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
@@ -550,7 +571,10 @@ func flushEndpointConntrack() {
 	if args.NoConntrack {
 		return
 	}
-	for _, epIP := range endpointIPs {
+	netlinkMu.Lock()
+	eps := append([]net.IP(nil), endpointIPs...)
+	netlinkMu.Unlock()
+	for _, epIP := range eps {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = exec.CommandContext(ctx, "conntrack", "-D", "-d", epIP.String()).Run()
 		cancel()
@@ -595,53 +619,73 @@ func switchActiveTunnel(newTun *Tunnel) {
 	}
 }
 
+func healthCheckInterval() time.Duration {
+	if activeTunnel == nil && args.CheckInterval > 3*time.Second {
+		return 3 * time.Second
+	}
+	return args.CheckInterval
+}
+
 func startFailoverMonitor(ctx context.Context) {
 	fails := 0
-	for {
-		interval := args.CheckInterval
-		if activeTunnel == nil && interval > 3*time.Second {
-			interval = 3 * time.Second
+	nextCheck := time.Now().Add(healthCheckInterval())
+	for ctx.Err() == nil {
+		if !time.Now().Before(nextCheck) {
+			fails = checkTunnelHealth(ctx, fails)
+			nextCheck = time.Now().Add(healthCheckInterval())
 		}
+		wake := nextCheck
+		for _, t := range tunnels {
+			if t.Link == nil && t.retryAt.Before(wake) {
+				wake = t.retryAt
+			}
+		}
+		timer := time.NewTimer(time.Until(wake))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(interval):
+		case <-timer.C:
 		}
-
-		cur := activeTunnel
-		if cur != nil {
-			if probeTunnel(ctx, cur, args.CheckTimeout) {
-				if fails > 0 {
-					log.Printf(green("[HEALTH] Active tunnel %s (%s) is healthy again"), cur.Name, tunnelLabel(cur))
-					fails = 0
-				}
-				continue
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			fails++
-			log.Printf(yellow("[HEALTH] Active tunnel %s (%s) check failed (%d/%d)"),
-				cur.Name, tunnelLabel(cur), fails, args.FailThreshold)
-			if fails < args.FailThreshold {
-				continue
-			}
-		} else {
-			flushEndpointConntrack()
+		if retryTunnels(ctx) && activeTunnel == nil {
+			nextCheck = time.Now()
 		}
+	}
+}
 
-		var next *Tunnel
-		for _, cand := range tunnels {
-			if cand != cur && probeTunnel(ctx, cand, args.CheckTimeout) {
-				next = cand
-				break
+func checkTunnelHealth(ctx context.Context, fails int) int {
+	cur := activeTunnel
+	if cur != nil {
+		if probeTunnel(ctx, cur, args.CheckTimeout) {
+			if fails > 0 {
+				log.Printf(green("[HEALTH] Active tunnel %s (%s) is healthy again"), cur.Name, tunnelLabel(cur))
 			}
+			return 0
 		}
 		if ctx.Err() != nil {
-			return
+			return fails
 		}
-
-		fails = 0
-		switchActiveTunnel(next)
+		fails++
+		log.Printf(yellow("[HEALTH] Active tunnel %s (%s) check failed (%d/%d)"),
+			cur.Name, tunnelLabel(cur), fails, args.FailThreshold)
+		if fails < args.FailThreshold {
+			return fails
+		}
+	} else {
+		flushEndpointConntrack()
 	}
+
+	var next *Tunnel
+	for _, cand := range tunnels {
+		if cand != cur && probeTunnel(ctx, cand, args.CheckTimeout) {
+			next = cand
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return fails
+	}
+
+	switchActiveTunnel(next)
+	return 0
 }
